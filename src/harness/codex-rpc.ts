@@ -134,9 +134,17 @@ export class CodexSessions implements CodexPort {
     const result = saved ? await this.request('thread/resume', { ...common, threadId: saved, excludeTurns: true })
       : await this.request('thread/start', { ...common, dynamicTools: tools, ephemeral })
     const threadId = result.thread.id as string
+    if (saved) await this.updateInstructions(threadId, instructions)
     this.store.set('codex-thread', key, threadId)
     this.sessions.set(key, { threadId, instructions, cwd, sandbox: common.sandbox })
     return threadId
+  }
+  private async updateInstructions(threadId: string, instructions: string): Promise<void> {
+    // thread/resume may replay old developer messages without appending the new
+    // configuration. Append an actual developer message to the durable history.
+    await this.request('thread/inject_items', { threadId, items: [{ type: 'message', role: 'developer', content: [{
+      type: 'input_text', text: 'Updated host instructions: the following instructions replace the previous host instructions.\n\n' + instructions,
+    }] }] })
   }
   /** Serialize submissions, while allowing follow-ups to steer an active model turn. */
   send(key: string, requestId: string, text: string, instructions?: string, selection?: { model: string; reasoningEffort?: string }): Promise<void> {
@@ -145,7 +153,7 @@ export class CodexSessions implements CodexPort {
       const session = this.sessions.get(key)
       if (!session) throw new Error('Session is not initialized')
       if (!session.activeTurn && instructions !== undefined && instructions !== session.instructions) {
-        await this.request('thread/resume', { threadId: session.threadId, developerInstructions: instructions, excludeTurns: true })
+        await this.updateInstructions(session.threadId, instructions)
         session.instructions = instructions
       }
       let messageId = this.store.get<string>('codex-message', requestId)

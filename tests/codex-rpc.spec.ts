@@ -16,14 +16,62 @@ it.each([false, true])('applies explicit host access to new and resumed sessions
   for (const router of [false, true]) {
     const key = router ? 'admission' : 'worker'
     await sessions.ensure(key, '/tmp', 'Instructions', [], router)
-    expect(request).toHaveBeenLastCalledWith(resume ? 'thread/resume' : 'thread/start', expect.objectContaining({
+    expect(request).toHaveBeenCalledWith(resume ? 'thread/resume' : 'thread/start', expect.objectContaining({
       sandbox: router ? 'read-only' : 'danger-full-access', approvalPolicy: router ? 'on-request' : 'never',
     }))
+    if (resume) expect(request).toHaveBeenLastCalledWith('thread/inject_items', expect.objectContaining({ threadId: 'saved-thread' }))
     await sessions.send(key, `request-${key}`, 'Task')
     expect(request).toHaveBeenLastCalledWith('turn/start', expect.objectContaining({
       sandboxPolicy: router ? { type: 'readOnly', networkAccess: true } : { type: 'dangerFullAccess' },
     }))
   }
+})
+it('reloads changed instructions on the same conversation before starting the next turn', async () => {
+  const sessions = new CodexSessions({ get: () => undefined, set: () => {} }, '/unused')
+  const request = vi.spyOn(sessions, 'request').mockImplementation(async (method, params: any) =>
+    method === 'turn/start' ? { turn: { id: 'turn' } } : { thread: { id: params.threadId ?? 'original-thread' } })
+  await sessions.ensure('worker', '/tmp', 'Old repository rules', [])
+  await sessions.send('worker', 'first', 'Task', 'Old repository rules')
+  await sessions.message({ method: 'turn/completed', params: { threadId: 'original-thread', turn: { id: 'turn' } } })
+  request.mockClear()
+  await sessions.send('worker', 'retry', 'Continue the task', 'Wiki is allowed')
+  expect(request.mock.calls.map(([method]) => method)).toEqual(['thread/inject_items', 'turn/start'])
+  expect(request).toHaveBeenNthCalledWith(1, 'thread/inject_items', {
+    threadId: 'original-thread', items: [{ type: 'message', role: 'developer', content: [{ type: 'input_text',
+      text: expect.stringContaining('Wiki is allowed') }] }],
+  })
+  expect(request).toHaveBeenLastCalledWith('turn/start', expect.objectContaining({ threadId: 'original-thread' }))
+})
+it('does not submit or mark an input delivered when refreshing instructions fails', async () => {
+  const values = new Map<string, unknown>()
+  const sessions = new CodexSessions({ get: <T>(kind: string, id: string) => values.get(`${kind}:${id}`) as T | undefined,
+    set: (kind, id, value) => { values.set(`${kind}:${id}`, value) } }, '/unused')
+  const request = vi.spyOn(sessions, 'request').mockResolvedValue({ thread: { id: 'original-thread' } })
+  await sessions.ensure('worker', '/tmp', 'Old rules', [])
+  request.mockImplementation(async method => {
+    if (method === 'thread/inject_items') throw new Error('Instruction update failed')
+    return {}
+  })
+  await expect(sessions.send('worker', 'retry', 'Task', 'New rules')).rejects.toThrow('Instruction update failed')
+  expect(values.has('codex-delivered:retry')).toBe(false)
+  expect(request.mock.calls.some(([method]) => method === 'turn/start')).toBe(false)
+  request.mockClear().mockImplementation(async method => method === 'turn/start' ? { turn: { id: 'turn' } } : {})
+  await sessions.send('worker', 'retry', 'Task', 'New rules')
+  expect(request.mock.calls.map(([method]) => method)).toEqual(['thread/inject_items', 'turn/start'])
+})
+it('defers instruction changes while steering an active turn, then applies them before the next turn', async () => {
+  const sessions = new CodexSessions({ get: () => undefined, set: () => {} }, '/unused')
+  const request = vi.spyOn(sessions, 'request').mockImplementation(async (method, params: any) =>
+    method === 'turn/start' ? { turn: { id: 'turn' } } : { thread: { id: params.threadId ?? 'original-thread' } })
+  await sessions.ensure('worker', '/tmp', 'Old rules', [])
+  await sessions.send('worker', 'first', 'Task', 'Old rules')
+  request.mockClear()
+  await sessions.send('worker', 'follow-up', 'More context', 'New rules')
+  expect(request.mock.calls.map(([method]) => method)).toEqual(['turn/steer'])
+  await sessions.message({ method: 'turn/completed', params: { threadId: 'original-thread', turn: { id: 'turn' } } })
+  request.mockClear()
+  await sessions.send('worker', 'next', 'Continue', 'New rules')
+  expect(request.mock.calls.map(([method]) => method)).toEqual(['thread/inject_items', 'turn/start'])
 })
 it('creates a no-subagent session, dispatches scoped tool calls, streams input and completion, and deduplicates submission', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'codex-protocol-'))
