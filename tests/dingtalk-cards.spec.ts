@@ -1,7 +1,7 @@
 import { beforeEach, expect, it, vi, type Mock } from 'vitest'
 import { DWClient, TOPIC_ROBOT } from 'dingtalk-stream'
 import { DingTalk, dingTalkKind, dingTalkRoute, dingTalkTrigger } from '../src/sources/dingtalk.ts'
-import { acknowledgeCard, DingTalkCards, pendingCardReplies, receiptId, replyToCard, resolveCardReply } from '../src/sources/dingtalk-cards.ts'
+import { acknowledgeCard, DingTalkCards, fallbackCardReply, pendingCardReplies, receiptId, remindCardReply, replyToCard, resolveCardReply } from '../src/sources/dingtalk-cards.ts'
 import type { SourceContext } from '../src/sources/host.ts'
 import type { OutboundMessage, Trigger } from '../src/core/index.ts'
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
@@ -359,6 +359,60 @@ it('routes interleaved inputs and late reports by their input binding instead of
   expect(cards.delivery('ticket', 'first', origin.id)).toEqual(first)
   expect(pendingCardReplies(context, 'ticket')).toHaveLength(0)
 })
+it.each([true, false])('closes an unanswered reminded card with an honest fallback, acknowledged: %s', async acknowledged => {
+  await receipt()
+  const binding = cards.delivery('ticket', 'first', origin.id)!
+  if (acknowledged) {
+    acknowledgeCard(context, binding.card_id, '正在检查', 'ticket')
+    await cards.send(notify.mock.calls.at(-1)![0])
+  }
+  expect(fallbackCardReply(context, binding.card_id)).toBe(false)
+  expect(remindCardReply(context, binding.card_id)).toBe(true)
+  notify.mockClear()
+  expect(fallbackCardReply(context, binding.card_id)).toBe(true)
+  const queued = notify.mock.calls.map(([message]) => message)
+  expect(queued.map(message => message.kind)).toEqual(acknowledged ? ['reply'] : ['acknowledgement', 'reply'])
+  expect(queued.at(-1)).toMatchObject({ ticketId: 'ticket', text: expect.stringContaining('无法确认任务是否完成'),
+    channel: { address: { cardId: binding.card_id, triggerId: origin.id } } })
+  for (const message of queued) await cards.send(message)
+  expect(requestBody(http.mock.calls.length - 1).cardData.cardParamMap).toMatchObject({ flowStatus: '3',
+    markdown: expect.stringContaining('无法确认任务是否完成') })
+  expect(pendingCardReplies(context)).toEqual([])
+  expect(fallbackCardReply(context, binding.card_id)).toBe(false)
+  expect(notify).toHaveBeenCalledTimes(queued.length)
+  // Closing the card does not end the ticket or prevent a subsequent authorized handoff.
+  cards.delivery('ticket', 'recovery', origin.id)
+  expect(pendingCardReplies(context)[0]).toMatchObject({ reply_reminded: false })
+  expect(fallbackCardReply(context, binding.card_id)).toBe(false)
+})
+
+it('does not replace a real final reply after a reminder', async () => {
+  const binding = cards.delivery('ticket', 'first', origin.id)!
+  acknowledgeCard(context, binding.card_id, '正在检查', 'ticket')
+  remindCardReply(context, binding.card_id)
+  replyToCard(context, binding.card_id, '已验证完成', 'ticket')
+  notify.mockClear()
+  expect(fallbackCardReply(context, binding.card_id)).toBe(false)
+  expect(notify).not.toHaveBeenCalled()
+})
+
+it('retries fallback delivery on the original card without duplicating its final message', async () => {
+  await receipt()
+  const binding = cards.delivery('ticket', 'first', origin.id)!
+  acknowledgeCard(context, binding.card_id, '正在检查', 'ticket')
+  await cards.send(notify.mock.calls.at(-1)![0])
+  remindCardReply(context, binding.card_id)
+  fallbackCardReply(context, binding.card_id)
+  const final = notify.mock.calls.at(-1)![0]
+  http.mockResolvedValueOnce({ ok: false, status: 503 })
+  await expect(cards.send(final)).rejects.toThrow('HTTP 503')
+  await cards.send(final)
+  const body = requestBody(http.mock.calls.length - 1)
+  expect(body.outTrackId).toBe(binding.card_id)
+  expect(body.cardData.cardParamMap.flowStatus).toBe('3')
+  expect(body.cardData.cardParamMap.markdown.match(/无法确认任务是否完成/g)).toHaveLength(1)
+})
+
 it('puts the task reference in the native quote summary and body without unsupported client API actions', async () => {
   await receipt()
   expect(requestBody(0).cardData.cardParamMap.markdown).toBe('已收到 dingtalk 消息。')

@@ -20,7 +20,7 @@ import { allowedSender, settingsPolicy } from '../policy.ts'
 import type { ProjectEvent } from '../sources/project-events.ts'
 import { SourceRegistry } from '../sources/registry.ts'
 import { requestKind, requestTrigger } from '../sources/request.ts'
-import { acknowledgeCard, bindDingTalkReply, cardAcknowledgementId, githubMentionReplies, hasCardBinding, pendingCardReplies, remindCardReply, replyToCard, resolveCardReply } from '../sources/dingtalk-cards.ts'
+import { acknowledgeCard, bindDingTalkReply, cardAcknowledgementId, fallbackCardReply, githubMentionReplies, hasCardBinding, pendingCardReplies, remindCardReply, replyToCard, resolveCardReply } from '../sources/dingtalk-cards.ts'
 import { Commands } from '../infra/commands.ts'
 import type { Deployment, Machine } from '../deployment.ts'
 import { environmentOf, ticketEnvironment, type Variable } from './execution-environment.ts'
@@ -278,12 +278,16 @@ export class Runtime extends Service implements SourceHost {
           || effects.pending('reply') || effects.pending('launch') || effects.pending('delivery')) return
         const context = runtime.context({ kind: 'dingtalk', health: [] })
         for (const card of pendingCardReplies(context)) {
-          if (card.reply_reminded) continue
           const ticket = card.ticket_id ? store.tickets.get(card.ticket_id) : undefined
           const worker = card.ticket_id ? ctx.agents.get(workerSessionId(card.ticket_id) as SessionId) : undefined
           if (worker?.status === 'running' || worker?.inbox.nextStep.length || worker?.inbox.nextTurn.length
             || ticket?.undelivered.length) continue
           store.atomic(() => {
+            // A reminder is one recovery attempt, not permission to leave an unanswered card spinning forever.
+            if (card.reply_reminded) {
+              fallbackCardReply(context, card.card_id)
+              return
+            }
             if (!remindCardReply(context, card.card_id)) return
             sessions.relay(`card-reply-required:${card.card_id}`, JSON.stringify({ kind: 'card_reply_required', ...card,
               note: 'This card requires an initial agent confirmation and an explicit final reply. If initial_confirmation_required is true, send action=acknowledge first. Check the disposition or worker handoff, then reply on this exact card. Ignored, duplicate and no-action outcomes must be stated explicitly. A reply on another card does not satisfy this card. Do not invent completion.' }))

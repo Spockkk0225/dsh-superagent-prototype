@@ -132,6 +132,18 @@ export function remindCardReply(context: SourceContext, id: string): boolean {
   return true
 }
 
+/** Last resort after the reminder was processed and all handlers are idle. Does not assert a task outcome. */
+export function fallbackCardReply(context: SourceContext, id: string): boolean {
+  return context.atomic(() => {
+    const card = context.state.get(cards(id))
+    if (!card || closed(card) || !card.replyReminded) return false
+    if (!pendingCardReplies(context).some(pending => pending.card_id === id)) return false
+    acknowledgeCard(context, id, '已收到消息，处理过程中出现异常。')
+    replyToCard(context, id, '本轮处理出现异常，未能正常回传最终结果。目前无法确认任务是否完成，请勿将本消息视为成功确认。')
+    return true
+  })
+}
+
 /** Initial agent confirmation for any bound card, including system events and cards owned by the main agent. */
 export function acknowledgeCard(context: SourceContext, id: string, text: string, ticketId?: string): string {
   return context.atomic(() => {
@@ -154,7 +166,7 @@ export function acknowledgeCard(context: SourceContext, id: string, text: string
   })
 }
 
-/** Called only by an agent's explicit reply tool, never synthesizes a successful result. */
+/** Queues an explicit card reply or the transport fallback, never synthesizing a successful result. */
 export function replyToCard(context: SourceContext, id: string, text: string, ticketId?: string): string {
   return context.atomic(() => {
     const card = context.state.get(cards(id))

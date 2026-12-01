@@ -20,9 +20,11 @@ import { KV } from '../src/kv.ts'
 import { SettingsSchema, policyVersion, type SettingsOrigin } from '../src/policy.ts'
 import { readFileSync, readdirSync, writeFileSync } from 'node:fs'
 import { feishuKind } from '../src/sources/feishu.ts'
+import { dingTalkKind } from '../src/sources/dingtalk.ts'
+import { DingTalkCards, pendingCardReplies } from '../src/sources/dingtalk-cards.ts'
 import { githubKind, pollRound } from '../src/sources/github.ts'
 import { CliError, Commands } from '../src/infra/commands.ts'
-import { UserError, key, runningAssignment, said, threadKey, waitsForPerson, type Trigger } from '../src/core/index.ts'
+import { UserError, key, runningAssignment, said, threadKey, waitsForPerson, type OutboundMessage, type Trigger } from '../src/core/index.ts'
 import { feishuTrigger } from '../src/sources/feishu.ts'
 import { feishuChannel } from '../src/sources/feishu.ts'
 import { commentTrigger, githubChannel } from '../src/sources/github.ts'
@@ -215,6 +217,51 @@ beforeEach(async () => {
   deliveries.mockClear()
 })
 afterEach(async () => { expect(controller.prompt).not.toHaveBeenCalled(); await runtime?.stop(); vi.restoreAllMocks(); rmSync(directory, { recursive: true, force: true }) })
+
+it('delivers a fallback after a failed result reply, only after the reminder and both handlers are idle', async () => {
+  const { trigger, ticket, sessionId } = await acceptedTicket()
+  const sent = vi.fn(async (_message: OutboundMessage) => {})
+  const kind = dingTalkKind(sent)
+  runtime.sources.register(kind)
+  const settings = runtime.store.settings()
+  runtime.store.saveSettings({ ...settings, sources: { ...settings.sources, dingtalk: { enabled: true, config: {} } } })
+  const context = runtime.context(kind)
+  const event = { ...trigger, channel: { source: 'dingtalk', thread: 'dingtalk:group',
+    address: { conversationId: 'group', triggerId: trigger.id } } }
+  runtime.store.triggers.save(event)
+  const cards = new DingTalkCards(context, 'template', async () => 'unused')
+  const binding = cards.delivery(ticket.id, 'failed-handoff', trigger.id)!
+  const saved = runtime.store.tickets.get(ticket.id)!
+  saved.assignments.at(-1)!.report = { state: 'failed', summary: 'Worker lacks the configuration tool', at: new Date().toISOString() }
+  runtime.store.tickets.save(saved)
+  await runtime.sendReplies()
+  const idle = (id: string) => {
+    const agent = agents.get(id)!
+    agent.status = 'idle'; agent.inbox.nextTurn.length = 0; agent.inbox.nextStep.length = 0
+  }
+  idle(runtime.masterId)
+  // An executing worker must retain ownership of the card.
+  await runtime.pump(); await runtime.idle()
+  expect(pendingCardReplies(context)[0]?.reply_reminded).toBe(false)
+  idle(sessionId)
+  await runtime.pump(); await runtime.idle()
+  expect(relays(runtime.masterId).at(-1)).toMatchObject({ kind: 'card_reply_required', card_id: binding.card_id })
+  // A running main agent still has an opportunity to recover and deliver a verified result.
+  await runtime.pump(); await runtime.idle()
+  expect(pendingCardReplies(context)).toHaveLength(1)
+  await expect(runTool(runtime.masterId, 'orchestrator_reply', { purpose: 'result', ticket_id: ticket.id,
+    card_id: binding.card_id, text: '已注册' })).rejects.toThrow(/not ready/i)
+  idle(runtime.masterId)
+  await runtime.pump(); await runtime.idle()
+  expect(pendingCardReplies(context)).toEqual([])
+  expect(sent.mock.calls.at(-1)?.[0]).toMatchObject({ kind: 'reply',
+    text: expect.stringContaining('无法确认任务是否完成'), channel: { address: { cardId: binding.card_id } } })
+  expect(runtime.store.tickets.get(ticket.id)).toMatchObject({ assignments: [{ report: { state: 'failed' } }] })
+  expect(runtime.store.tickets.get(ticket.id)?.ended).toBeUndefined()
+  const count = sent.mock.calls.length
+  await runtime.pump(); await runtime.idle()
+  expect(sent).toHaveBeenCalledTimes(count)
+})
 
 it('relays an explicit member mention as a candidate and creates the ticket, acknowledgement, subscription and worker on accept', async () => {
   const { trigger, ticket, sessionId } = await acceptedTicket()
