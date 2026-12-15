@@ -21,7 +21,7 @@ import { SettingsSchema, policyVersion, type SettingsOrigin } from '../src/polic
 import { readFileSync, readdirSync, writeFileSync } from 'node:fs'
 import { feishuKind } from '../src/sources/feishu.ts'
 import { dingTalkKind } from '../src/sources/dingtalk.ts'
-import { DingTalkCards, pendingCardReplies } from '../src/sources/dingtalk-cards.ts'
+import { DingTalkCards, pendingCardReplies, remindCardReply } from '../src/sources/dingtalk-cards.ts'
 import { githubKind, pollRound } from '../src/sources/github.ts'
 import { CliError, Commands } from '../src/infra/commands.ts'
 import { UserError, key, runningAssignment, said, threadKey, waitsForPerson, type OutboundMessage, type Trigger } from '../src/core/index.ts'
@@ -217,6 +217,37 @@ beforeEach(async () => {
   deliveries.mockClear()
 })
 afterEach(async () => { expect(controller.prompt).not.toHaveBeenCalled(); await runtime?.stop(); vi.restoreAllMocks(); rmSync(directory, { recursive: true, force: true }) })
+
+it.each([false, true])('keeps a card open while an idle worker waits for a build (reminded: %s)', async reminded => {
+  const { trigger, ticket, sessionId } = await acceptedTicket()
+  const sent = vi.fn(async (_message: OutboundMessage) => {})
+  const kind = dingTalkKind(sent)
+  runtime.sources.register(kind)
+  const settings = runtime.store.settings()
+  runtime.store.saveSettings({ ...settings, sources: { ...settings.sources, dingtalk: { enabled: true, config: {} } } })
+  const context = runtime.context(kind)
+  runtime.store.triggers.save({ ...trigger, channel: { source: 'dingtalk', thread: 'dingtalk:group',
+    address: { conversationId: 'group', triggerId: trigger.id } } })
+  const cards = new DingTalkCards(context, 'template', async () => 'unused')
+  const binding = cards.delivery(ticket.id, 'build-handoff', trigger.id)!
+  if (reminded) remindCardReply(context, binding.card_id)
+  const build = jobs.run(sessionId, 'neug-build')
+  for (const id of [runtime.masterId, sessionId]) {
+    const agent = agents.get(id)!
+    agent.status = 'idle'; agent.inbox.nextTurn.length = 0; agent.inbox.nextStep.length = 0
+  }
+  const agent = agents.get(sessionId)!
+  ;(runtime as unknown as { ctx: Context }).ctx.emit('agent/status', { agent, status: 'idle' } as never)
+  await vi.waitFor(() => expect(runtime.executor.busy(ticket.id)).toBe(true))
+  for (let pass = 0; pass < 3; pass++) { await runtime.pump(); await runtime.idle() }
+  expect(pendingCardReplies(context)).toMatchObject([{ card_id: binding.card_id, reply_reminded: reminded }])
+  expect(sent.mock.calls.some(([message]) => message.kind === 'reply')).toBe(false)
+  jobs.end(build)
+  await vi.waitFor(() => expect(runtime.executor.busy(ticket.id)).toBe(false))
+  await runtime.pump(); await runtime.idle()
+  if (reminded) expect(pendingCardReplies(context)).toEqual([])
+  else expect(relays(runtime.masterId).at(-1)).toMatchObject({ kind: 'card_reply_required', card_id: binding.card_id })
+})
 
 it.each([false, true])('delivers a fallback only after the reminder and all bound handlers are idle (shared card: %s)', async shared => {
   const { trigger, ticket, sessionId } = await acceptedTicket()

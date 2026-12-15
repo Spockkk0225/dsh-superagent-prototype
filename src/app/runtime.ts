@@ -283,7 +283,9 @@ export class Runtime extends Service implements SourceHost {
           if (card.ticket_ids.some(ticketId => {
             const ticket = store.tickets.get(ticketId)
             const worker = ctx.agents.get(workerSessionId(ticketId) as SessionId)
-            return worker?.status === 'running' || worker?.inbox.nextStep.length || worker?.inbox.nextTurn.length
+            // An idle model turn can still own a running build or subagent.
+            // Keep the card open while the executor waits for that work to settle.
+            return executor.busy(ticketId) || worker?.status === 'running' || worker?.inbox.nextStep.length || worker?.inbox.nextTurn.length
               || ticket?.undelivered.length
           })) continue
           store.atomic(() => {
