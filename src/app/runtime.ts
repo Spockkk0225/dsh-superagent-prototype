@@ -278,10 +278,14 @@ export class Runtime extends Service implements SourceHost {
           || effects.pending('reply') || effects.pending('launch') || effects.pending('delivery')) return
         const context = runtime.context({ kind: 'dingtalk', health: [] })
         for (const card of pendingCardReplies(context)) {
-          const ticket = card.ticket_id ? store.tickets.get(card.ticket_id) : undefined
-          const worker = card.ticket_id ? ctx.agents.get(workerSessionId(card.ticket_id) as SessionId) : undefined
-          if (worker?.status === 'running' || worker?.inbox.nextStep.length || worker?.inbox.nextTurn.length
-            || ticket?.undelivered.length) continue
+          // A handoff can bind several tickets to one card. The last delivery's
+          // worker may have exited while another bound worker is still executing.
+          if (card.ticket_ids.some(ticketId => {
+            const ticket = store.tickets.get(ticketId)
+            const worker = ctx.agents.get(workerSessionId(ticketId) as SessionId)
+            return worker?.status === 'running' || worker?.inbox.nextStep.length || worker?.inbox.nextTurn.length
+              || ticket?.undelivered.length
+          })) continue
           store.atomic(() => {
             // A reminder is one recovery attempt, not permission to leave an unanswered card spinning forever.
             if (card.reply_reminded) {

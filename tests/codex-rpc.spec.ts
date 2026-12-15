@@ -103,6 +103,44 @@ it('creates a no-subagent session, dispatches scoped tool calls, streams input a
   }
   expect(unavailable.mock.calls).toEqual([['worker:one', 'command'], ['worker:one', 'file-change']])
 })
+it.each([false, true])('handles a broken stdin pipe without an unhandled error (closing: %s)', async closing => {
+  const binary = fileURLToPath(new URL('./fixtures/codex-rpc.mjs', import.meta.url))
+  chmodSync(binary, 0o755)
+  const sessions = new CodexSessions({ get: () => undefined, set: () => {} }, binary)
+  cleanups.push(() => sessions.close())
+  const failure = sessions.onFailure = vi.fn()
+  await sessions.start()
+  await sessions.ensure('worker', tmpdir(), 'Instructions', [])
+  const child = (sessions as any).process
+  const write = vi.spyOn(child.stdin, 'write').mockImplementation(() => {
+    queueMicrotask(() => child.stdin.emit('error', Object.assign(new Error('write EPIPE'), { code: 'EPIPE' })))
+    return false
+  })
+  try {
+    if (closing) {
+      await sessions.close()
+      expect(failure).not.toHaveBeenCalled()
+    } else {
+      await expect(sessions.request('probe', {})).rejects.toThrow('Codex connection closed')
+      child.stdin.emit('error', new Error('Repeated pipe error'))
+      expect(failure).toHaveBeenCalledOnce()
+      await expect(sessions.request('probe', {})).rejects.toThrow('Codex is disconnected')
+    }
+  } finally { write.mockRestore() }
+})
+it('closes promptly when the child has already exited from a signal', async () => {
+  const binary = fileURLToPath(new URL('./fixtures/codex-rpc.mjs', import.meta.url))
+  chmodSync(binary, 0o755)
+  const sessions = new CodexSessions({ get: () => undefined, set: () => {} }, binary)
+  cleanups.push(() => sessions.close())
+  await sessions.start()
+  await sessions.ensure('worker', tmpdir(), 'Instructions', [])
+  const child = (sessions as any).process
+  const exited = new Promise<void>(resolve => child.once('exit', () => resolve()))
+  child.kill('SIGTERM')
+  await exited
+  await sessions.close()
+}, 2000)
 it.skipIf(!process.env.CODEX_GH_SMOKE_BINARY)('lets two fresh sandboxed workers use host GitHub auth through native allow rules', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'codex-gh-auth-'))
   const values = new Map<string, unknown>()

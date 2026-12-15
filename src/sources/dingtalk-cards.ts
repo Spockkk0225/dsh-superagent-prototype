@@ -120,6 +120,7 @@ export function pendingCardReplies(context: SourceContext, ticketId?: string) {
       || !!card.ticketId && !!card.deliveryId && context.state.get(workerDeliveries(card.ticketId, card.deliveryId)) === id
     if (!bound) return []
     return [{ card_id: id, trigger_id: card.triggerId, ticket_id: ticketId ?? card.ticketId,
+      ticket_ids: [...new Set([...card.ticketIds ?? [], ...card.ticketId ? [card.ticketId] : []])],
       conversation_id: card.conversationId, initial_confirmation_required: !acknowledged(card),
       reply_reminded: card.replyReminded ?? false }]
   })

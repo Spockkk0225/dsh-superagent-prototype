@@ -25,6 +25,7 @@ export class CodexSessions implements CodexPort {
   private sessions = new Map<string, Session>()
   private creating = new Map<string, Promise<string>>()
   private closing = false
+  private disconnected = false
   private agentConfig = false
   onApprovalUnavailable: (key: string, kind: 'command' | 'file-change') => void = () => {}
   private writes = new Map<string, Promise<void>>()
@@ -51,13 +52,18 @@ export class CodexSessions implements CodexPort {
     })
     // stderr may contain prompts, paths, or provider credentials. Do not relay it to chat or logs.
     this.process.stderr.resume()
+    // Pipe failures are emitted by stdin, not by the ChildProcess. Ctrl+C can
+    // close the child before shutdown finishes its final protocol requests.
+    this.process.stdin.on('error', () => this.fail(new Error('Codex connection closed')))
     this.process.on('error', () => this.fail(new Error('Unable to start Codex CLI')))
-    this.process.on('exit', () => { if (!this.closing) this.fail(new Error('Codex app-server exited; restart the service to recover')) })
+    this.process.on('exit', () => this.fail(new Error(this.closing ? 'Codex shutdown'
+      : 'Codex app-server exited; restart the service to recover')))
     await this.request('initialize', { clientInfo: { name: 'superagent_dingtalk', version: '0.1.0' }, capabilities: { experimentalApi: true } })
     this.write({ method: 'initialized' })
   }
   private write(message: RpcMessage): void {
-    if (!this.process || this.process.stdin.destroyed) throw new Error('Codex is disconnected')
+    if (this.disconnected || !this.process || this.process.exitCode !== null || this.process.signalCode !== null
+      || this.process.stdin.destroyed || this.process.stdin.writableEnded) throw new Error('Codex is disconnected')
     this.process.stdin.write(JSON.stringify(message) + '\n')
   }
   request(method: string, params: unknown): Promise<any> {
@@ -190,15 +196,17 @@ export class CodexSessions implements CodexPort {
     if (session) await this.request('thread/backgroundTerminals/clean', { threadId: session.threadId })
   }
   private fail(error: Error): void {
+    const first = !this.disconnected
+    this.disconnected = true
     for (const pending of this.pending.values()) { clearTimeout(pending.timer); pending.reject(error) }
-    this.pending.clear(); if (!this.closing) this.onFailure(error)
+    this.pending.clear(); if (first && !this.closing) this.onFailure(error)
   }
   async close(): Promise<void> {
     this.closing = true
     await Promise.allSettled([...this.sessions.keys()].map(key => this.interrupt(key)))
     this.fail(new Error('Codex shutdown'))
     const child = this.process
-    if (!child || child.exitCode !== null) return
+    if (!child || child.exitCode !== null || child.signalCode !== null) return
     await new Promise<void>(resolve => {
       const timer = setTimeout(() => { child.kill('SIGKILL') }, 5000)
       child.once('exit', () => { clearTimeout(timer); resolve() })

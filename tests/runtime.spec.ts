@@ -218,7 +218,7 @@ beforeEach(async () => {
 })
 afterEach(async () => { expect(controller.prompt).not.toHaveBeenCalled(); await runtime?.stop(); vi.restoreAllMocks(); rmSync(directory, { recursive: true, force: true }) })
 
-it('delivers a fallback after a failed result reply, only after the reminder and both handlers are idle', async () => {
+it.each([false, true])('delivers a fallback only after the reminder and all bound handlers are idle (shared card: %s)', async shared => {
   const { trigger, ticket, sessionId } = await acceptedTicket()
   const sent = vi.fn(async (_message: OutboundMessage) => {})
   const kind = dingTalkKind(sent)
@@ -231,6 +231,9 @@ it('delivers a fallback after a failed result reply, only after the reminder and
   runtime.store.triggers.save(event)
   const cards = new DingTalkCards(context, 'template', async () => 'unused')
   const binding = cards.delivery(ticket.id, 'failed-handoff', trigger.id)!
+  // A later delivery to an exited registration handler must not hide the
+  // still-running worker that owns the actual task on the same card.
+  if (shared) cards.delivery('exited-registration-ticket', 'registration-handoff', trigger.id)
   const saved = runtime.store.tickets.get(ticket.id)!
   saved.assignments.at(-1)!.report = { state: 'failed', summary: 'Worker lacks the configuration tool', at: new Date().toISOString() }
   runtime.store.tickets.save(saved)
