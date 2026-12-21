@@ -16,7 +16,12 @@ async function main() {
     return
   }
   const repository = await commandRepository(config, args)
-  const { token } = await installationToken({ ...config, repository })
+  const access = await installationToken({ ...config, repository })
+  if (args[0] === 'auth' && args[1] === 'app-permissions') {
+    process.stdout.write(`${JSON.stringify({ repository, permissions: access.permissions, expires_at: access.expires_at })}\n`)
+    return
+  }
+  const { token } = access
   const child = spawn(config.cli, args, { stdio: 'inherit', env: { ...process.env, GH_TOKEN: token,
     GITHUB_TOKEN: undefined, GH_REPO: repository, GH_PROMPT_DISABLED: '1' } })
   for (const signal of ['SIGINT', 'SIGTERM'] as const) process.once(signal, () => { child.kill(signal) })

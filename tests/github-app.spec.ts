@@ -114,6 +114,14 @@ it('discovers newly authorized repositories and keeps their tokens restricted an
   })]])
   expect(config.app.installationId).toBe('34')
 })
+it('reports repository App token permissions without exposing credentials or using personal viewer permissions', async () => {
+  vi.stubGlobal('fetch', vi.fn(async () => response(credential('secret-app-token'))))
+  await installationToken(config)
+  const wrapper = await writeAppCli(config)
+  const { stdout } = await exec(wrapper, ['auth', 'app-permissions', '--repo', 'acme/widgets'])
+  expect(JSON.parse(stdout)).toEqual({ repository: 'acme/widgets', permissions, expires_at: expect.any(String) })
+  expect(stdout).not.toContain('secret-app-token')
+})
 it.each(['missing', 'unselected', 'wrong-app', 'wrong-owner', 'suspended'])('rejects unauthorized discovered repositories: %s', async reason => {
   config.app.discoverRepositories = true
   const fetcher = vi.fn(async (url: string) => {

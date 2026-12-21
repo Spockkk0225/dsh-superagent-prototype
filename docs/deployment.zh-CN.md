@@ -42,6 +42,8 @@ CODEX_SANDBOX=workspace-write
 
 1. **认证。** 个人模式使用服务账号所配置的 GitHub CLI 登录。App 模式设置 `SUPERAGENT_GITHUB_AUTH=app`、App ID、私钥路径和 installation 映射。具体变量见 [模板](../.env.template)。私钥留在 checkout 外，由服务账号读取。App 模式默认按需发现未配置映射的仓库 installation：GitHub App 若获组织全部仓库授权，新增仓库可直接访问，无需补映射或重启；仅授权部分仓库时，仍须在 GitHub 授权目标仓库。令牌继续限制为当前目标仓库，不使用个人账号回退。保存的 GitHub 来源配置中将 `app.discoverRepositories` 设为 `false` 可恢复仅允许显式映射的模式。自动发现不会将新仓库加入事件监听范围。
 2. **配置来源。** 通过本机管理 API 启用 GitHub，并按需打开 Issue、PR 或评论观察。在 DSH 面板运行时可使用「设置 → 来源 → GitHub」。全局「Agent 状态」显示各仓库状态，认证就绪与是否监听是独立信息。
+
+   App 权限排查使用 Super Agent 包装的 `gh auth app-permissions --repo owner/name`，返回当前目标仓库令牌的权限和过期时间，不返回令牌。`contents: write` 和 `pull_requests: write` 分别表示代码和 PR 写权限，实际操作仍受分支保护等仓库规则约束。仓库 API 的用户权限字段 `permissions.push`、`permissions.pull` 或 GraphQL `viewerPermission` 可能为假或空，不能据此判定 App 未获授权。
 3. **配置项目事件。** 已关联的 Issue、PR 和评审反馈通过 GitHub 适配器读取。是否应用相应事实由 `sources.github` 的事件开关控制。若使用 `watch` 白名单，请按需包括 `issues`、`pull_requests` 和 `comments`。 [事件配置](events/README.zh-CN.md)
 4. **检查操作者授权。** 对已关联 PR 的反馈，GitHub 账号需通过来源的允许名单。团队名册的外部账号资料与来源操作权限分别维护。在推进记录中可核对被忽略的反馈及原因。 [仓库协作](events/repository.zh-CN.md)
 
