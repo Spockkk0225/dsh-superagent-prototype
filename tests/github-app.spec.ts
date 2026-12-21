@@ -25,7 +25,7 @@ beforeEach(() => {
   directory = mkdtempSync(join(tmpdir(), 'github-app-'))
   const privateKeyPath = join(directory, 'app.pem')
   writeFileSync(privateKeyPath, keys.privateKey.export({ type: 'pkcs8', format: 'pem' }), { mode: 0o600 })
-  config = { app: { appId: '12', installationId: '34', privateKeyPath }, repository: 'acme/widgets', stateDir: directory, cli: '/bin/echo' }
+  config = { app: { appId: '12', installationId: '34', privateKeyPath, discoverRepositories: false }, repository: 'acme/widgets', stateDir: directory, cli: '/bin/echo' }
 })
 afterEach(() => { vi.unstubAllGlobals(); vi.restoreAllMocks(); rmSync(directory, { recursive: true, force: true }) })
 
@@ -96,7 +96,37 @@ it('uses the same cached App identity for CLI operations and git credentials, ov
     .toBe('username=x-access-token\npassword=installation-test-token\n\n')
 }, 10000)
 
-const multiple = (config: AppCommand): AppCommand => ({ ...config, app: { appId: config.app.appId, privateKeyPath: config.app.privateKeyPath,
+it('discovers newly authorized repositories and keeps their tokens restricted and cached separately', async () => {
+  delete config.app.discoverRepositories
+  const fetcher = vi.fn(async (url: string) => {
+    if (url.endsWith('/installation')) return response({ id: 78, app_id: 12, account: { login: 'new-org' }, suspended_at: null })
+    return response(credential('new-repository-token'))
+  })
+  vi.stubGlobal('fetch', fetcher)
+  const repository = await commandRepository(config, ['repo', 'view', 'new-org/new-repo'], {})
+  expect(repository).toBe('new-org/new-repo')
+  const target = { ...config, repository }
+  await expect(installationToken(target)).resolves.toMatchObject({ token: 'new-repository-token' })
+  await installationToken(target)
+  const exchanges = fetcher.mock.calls.filter(([url]) => url.endsWith('/access_tokens'))
+  expect(exchanges).toEqual([['https://api.github.com/app/installations/78/access_tokens', expect.objectContaining({
+    body: JSON.stringify({ repositories: ['new-repo'] }),
+  })]])
+  expect(config.app.installationId).toBe('34')
+})
+it.each(['missing', 'unselected', 'wrong-app', 'wrong-owner', 'suspended'])('rejects unauthorized discovered repositories: %s', async reason => {
+  config.app.discoverRepositories = true
+  const fetcher = vi.fn(async (url: string) => {
+    if (reason === 'missing' || url.endsWith('/access_tokens')) return response({ message: 'denied' }, 404)
+    return response({ id: 78, app_id: reason === 'wrong-app' ? 99 : 12,
+      account: { login: reason === 'wrong-owner' ? 'other' : 'new-org' }, suspended_at: reason === 'suspended' ? '2026-01-01T00:00:00Z' : null })
+  })
+  vi.stubGlobal('fetch', fetcher)
+  await expect(installationToken({ ...config, repository: 'new-org/new-repo' })).rejects.toThrow()
+  expect(fetcher.mock.calls.filter(([url]) => url.endsWith('/access_tokens'))).toHaveLength(reason === 'unselected' ? 1 : 0)
+})
+
+const multiple = (config: AppCommand): AppCommand => ({ ...config, app: { appId: config.app.appId, privateKeyPath: config.app.privateKeyPath, discoverRepositories: false,
   installations: [{ repository: 'acme/widgets', installationId: '34' }, { repository: 'alice/widgets', installationId: '56' }] } })
 it('validates unambiguous repository installation mappings while retaining the single-installation format', () => {
   expect(GithubAppSchema.safeParse(config.app).success).toBe(true)

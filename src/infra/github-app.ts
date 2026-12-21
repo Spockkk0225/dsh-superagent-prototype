@@ -11,6 +11,7 @@ import { z } from 'zod'
 const RepositorySchema = z.string().regex(/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/)
 export const GithubAppSchema = z.object({
   appId: z.string().regex(/^\d+$/), installationId: z.string().regex(/^\d+$/).optional(),
+  discoverRepositories: z.boolean().optional(),
   installations: z.array(z.object({ repository: RepositorySchema, installationId: z.string().regex(/^\d+$/) }).strict()).min(1).optional(),
   privateKeyPath: z.string().startsWith('/'),
 }).strict().refine(value => !!value.installationId !== !!value.installations, 'Set either installationId or installations')
@@ -73,13 +74,18 @@ export async function commandRepository(config: AppCommand, args: string[], env 
       if (!repository) throw new Error('Unsupported repository remote')
     }
   }
-  return repositoryInstallation(config, repository ?? config.repository).repository
+  return accessibleRepository(config, repository ?? config.repository)
+}
+/** Explicit mappings remain usable in restricted mode; discovery delegates repository access to GitHub. */
+function accessibleRepository(config: AppCommand, repository: string): string {
+  if (config.app.discoverRepositories === false) return repositoryInstallation(config, repository).repository
+  return normalizedRepository(repository)
 }
 /** Git must include the repository path (credential.useHttpPath) so fork and upstream do not share a host-wide token. */
 export function credentialRepository(config: AppCommand, input: string): string {
   const fields = Object.fromEntries(input.trim().split('\n').map(line => { const at = line.indexOf('='); return [line.slice(0, at), line.slice(at + 1).trim()] }))
   if (fields.protocol !== 'https' || fields.host !== 'github.com' || !fields.path) throw new Error('Missing GitHub credential repository')
-  return repositoryInstallation(config, normalizedRepository(fields.path)).repository
+  return accessibleRepository(config, normalizedRepository(fields.path))
 }
 const TokenSchema = z.object({ token: z.string().min(1), expires_at: z.string().datetime(),
   permissions: z.record(z.string(), z.string()) })
@@ -108,6 +114,16 @@ export const appCacheDirectory = (config: AppCommand): string => join(config.sta
 
 /** Cross-process cache and refresh lock: gh invocations and Git must not each mint a fresh token. */
 export async function installationToken(config: AppCommand) {
+  if ((!config.app.installations || !config.app.installations.some(route => route.repository.toLowerCase() === config.repository.toLowerCase()))
+    && config.app.discoverRepositories !== false) {
+    const installation = z.object({ id: z.number().int().positive(), app_id: z.number().int().positive(),
+      account: z.object({ login: z.string() }), suspended_at: z.string().nullable() })
+      .parse(await appRequest(`/repos/${normalizedRepository(config.repository)}/installation`, await appJwt(config.app)))
+    if (String(installation.app_id) !== config.app.appId || installation.suspended_at !== null
+      || installation.account.login.toLowerCase() !== config.repository.split('/')[0]!.toLowerCase()) throw new Error('Installation mismatch')
+    config = { ...config, app: { ...config.app, installationId: undefined,
+      installations: [...config.app.installations ?? [], { repository: config.repository, installationId: String(installation.id) }] } }
+  }
   const directory = appCacheDirectory(config)
   await mkdir(directory, { recursive: true, mode: 0o700 })
   const file = join(directory, 'installation.json')
